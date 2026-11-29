@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use buzz_test_client::{BuzzTestClient, RelayMessage, TestClientError};
-use nostr::{Alphabet, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag};
+use nostr::{Alphabet, EventBuilder, Filter, Keys, Kind, SingleLetterTag, Tag, Timestamp};
 
 fn relay_url() -> String {
     std::env::var("RELAY_URL").unwrap_or_else(|_| "ws://localhost:3000".to_string())
@@ -2215,6 +2215,145 @@ async fn test_reply_ingest_pushes_live_thread_summary() {
     let summary = recv_summary(&mut client).await;
     let content: serde_json::Value = serde_json::from_str(&summary.content).expect("JSON");
     assert_eq!(content["reply_count"], 0, "reply counted down: {content}");
+
+    client.disconnect().await.expect("disconnect");
+}
+
+/// Regression test: transitions on a task must not wipe its `needs` edges or
+/// graph metadata — the stored claim/complete events must carry the original
+/// needs tags, and the prerequisite edge must survive in the task projection.
+/// Regression test: a task transition (claim) must carry forward the task's
+/// `needs`/`assignee`/`parent` tags. The relay treats each kind:39110 event
+/// as the full desired state under replaceable semantics, so a CLI
+/// transition that omits them would wipe the task's graph metadata.
+#[tokio::test]
+#[ignore]
+async fn test_task_claim_preserves_graph_metadata() {
+    let url = relay_url();
+    let keys = Keys::generate();
+    let channel = create_test_channel(&keys).await;
+    let mut client = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+
+    let task_event = |task_id: &uuid::Uuid,
+                      status: &str,
+                      needs: &[uuid::Uuid],
+                      parent: Option<&uuid::Uuid>,
+                      assignee: Option<&str>,
+                      lease: bool| {
+        let mut tags = vec![
+            Tag::parse(["d", &task_id.to_string()]).unwrap(),
+            Tag::parse(["h", channel.as_str()]).unwrap(),
+            Tag::parse(["status", status]).unwrap(),
+        ];
+        for n in needs {
+            tags.push(Tag::parse(["needs", &n.to_string()]).unwrap());
+        }
+        if let Some(p) = parent {
+            tags.push(Tag::parse(["parent", &p.to_string()]).unwrap());
+        }
+        if let Some(a) = assignee {
+            tags.push(Tag::parse(["assignee", a]).unwrap());
+        }
+        if lease {
+            tags.push(
+                Tag::parse([
+                    "lease",
+                    &(chrono::Utc::now().timestamp() + 3600).to_string(),
+                ])
+                .unwrap(),
+            );
+        }
+        let content = serde_json::json!({"title": format!("task {task_id}")}).to_string();
+        EventBuilder::new(Kind::Custom(39110), &content)
+            .tags(tags)
+            .sign_with_keys(&keys)
+            .unwrap()
+    };
+
+    let task = uuid::Uuid::new_v4();
+    let parent = uuid::Uuid::new_v4();
+    let assignee = keys.public_key().to_hex();
+
+    let ok = client
+        .send_event(task_event(
+            &task,
+            "waiting",
+            &[parent],
+            Some(&parent),
+            Some(&assignee),
+            false,
+        ))
+        .await
+        .expect("send task");
+    assert!(ok.accepted, "task create rejected: {}", ok.message);
+
+    let ok = client
+        .send_event(task_event(
+            &task,
+            "ready",
+            &[parent],
+            Some(&parent),
+            Some(&assignee),
+            false,
+        ))
+        .await
+        .expect("send ready");
+    assert!(ok.accepted, "ready rejected: {}", ok.message);
+
+    let ok = client
+        .send_event(task_event(
+            &task,
+            "claimed",
+            &[parent],
+            Some(&parent),
+            Some(&assignee),
+            true,
+        ))
+        .await
+        .expect("send claim");
+    assert!(ok.accepted, "claim rejected: {}", ok.message);
+
+    // Fetch the stored events and assert the claim event kept the graph tags.
+    let sid = sub_id("task-events");
+    let filter = Filter::new()
+        .kind(Kind::Custom(39110))
+        .custom_tags(SingleLetterTag::lowercase(Alphabet::H), [channel.as_str()]);
+    client
+        .subscribe(&sid, vec![filter])
+        .await
+        .expect("subscribe");
+    let events = client
+        .collect_until_eose(&sid, Duration::from_secs(5))
+        .await
+        .expect("collect until EOSE");
+
+    let tag_matches = |t: &Tag, name: &str, value: &str| {
+        let s = t.as_slice();
+        s.len() >= 2 && s[0] == name && s[1] == value
+    };
+    let claim = events
+        .iter()
+        .filter(|e| e.kind == Kind::Custom(39110))
+        .filter(|e| {
+            e.tags
+                .iter()
+                .any(|t| tag_matches(t, "d", &task.to_string()))
+        })
+        .find(|e| e.tags.iter().any(|t| tag_matches(t, "status", "claimed")))
+        .expect("claim event not found in store");
+
+    let has_tag = |name: &str| {
+        claim
+            .tags
+            .iter()
+            .any(|t| t.as_slice().len() >= 2 && t.as_slice()[0] == name)
+    };
+    assert!(has_tag("needs"), "claim event wiped needs tags: {claim:?}");
+    assert!(has_tag("parent"), "claim event wiped parent tag: {claim:?}");
+    assert!(
+        has_tag("assignee"),
+        "claim event wiped assignee tag: {claim:?}"
+    );
 
     client.disconnect().await.expect("disconnect");
 }

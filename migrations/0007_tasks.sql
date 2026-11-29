@@ -27,7 +27,8 @@ CREATE TABLE tasks (
     -- Intended worker (advisory; claim policy enforced by the relay).
     assignee        BYTEA CHECK (assignee IS NULL OR length(assignee) = 32),
     -- Decomposition parent, same channel.
-    parent_task_id  UUID REFERENCES tasks(community_id, task_id) DEFERRABLE INITIALLY DEFERRED,
+    parent_task_id  UUID,
+    FOREIGN KEY (community_id, parent_task_id) REFERENCES tasks(community_id, task_id) DEFERRABLE INITIALLY DEFERRED,
     -- Current claim holder and lease expiry. Exclusive while lease_until > now().
     claimed_by      BYTEA CHECK (claimed_by IS NULL OR length(claimed_by) = 32),
     lease_until     TIMESTAMPTZ,

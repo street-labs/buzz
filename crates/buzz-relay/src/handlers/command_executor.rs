@@ -905,6 +905,21 @@ async fn handle_task(
     let mut tx = tx;
     let conn = tx.as_mut();
 
+    // Lock all tasks this transition references (self, parent, prereqs) in
+    // sorted order in one statement so concurrent submissions acquire the
+    // same rows in the same order — avoids deadlocks caught only later by
+    // the cycle check.
+    let mut referenced: Vec<Uuid> = req.prerequisites.clone();
+    if let Some(parent) = req.parent_task_id {
+        if parent != task_id {
+            referenced.push(parent);
+        }
+    }
+    referenced.push(task_id);
+    task::lock_tasks(conn, &community, referenced)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: task locking: {e}")))?;
+
     let current = task::get_task_for_update(conn, &community, task_id)
         .await
         .map_err(|e| IngestError::Internal(format!("error: task lookup: {e}")))?;

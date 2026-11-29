@@ -101,7 +101,7 @@ Allowed transitions and who may perform them:
 | From | To | Actor | Notes |
 |---|---|---|---|
 | any | `waiting` | creator | create; also re-open |
-| `waiting` | `ready` | creator or assignee | work is claimable |
+| `waiting` | `ready` | creator or claimer | work is claimable |
 | `ready` | `claimed` | any member | **atomic claim**; requires `lease` |
 | `claimed` | `claimed` | current claimer | lease renewal; `lease` required |
 | `claimed` | `completed` | claimer or creator | `evidence` REQUIRED |
@@ -158,11 +158,11 @@ relay:
 `buzz task` subcommands:
 
 - `create --channel <uuid> --title <title> [--description] [--assignee] [--parent] [--needs <uuid>...]` — creates a task in `waiting` (or `ready` if no prerequisites).
-- `list --channel <uuid> [--status <status>] [--mine]`
-- `get <task-id> --channel <uuid>`
-- `claim <task-id> --channel <uuid> [--lease-minutes <n>]` — atomic claim; on conflict, exits 5 (write conflict).
-- `update <task-id> --status <status> [--result <text>]`
-- `complete <task-id> --evidence <sha256-or-url> [--result <text>]`
+- `list --channel <uuid> [--status <status>] [--limit <n>]` — status filtering is client-side.
+- `get --task <task-id> --channel <uuid>`
+- `claim --task <task-id> --channel <uuid> [--lease-minutes <n>]` — atomic claim; on conflict, exits 5 (write conflict).
+- `update --task <task-id> --channel <uuid> --status <status> [--result <text>] [--evidence <text>]` — carries the task's `needs`/`assignee`/`parent` tags forward; transitions never clear graph metadata.
+- `complete --task <task-id> --channel <uuid> --evidence <sha256-or-url> [--result <text>]`
 
 Queries read the `tasks` table via `POST /query` filters on `kinds: [39110]`
 scoped by `h` plus the latest state, or the dedicated task listing surface.

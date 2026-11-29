@@ -400,6 +400,26 @@ pub async fn get_task_for_update(
     }
 }
 
+/// Lock a set of task rows in a single statement, ordered by task_id, to
+/// avoid deadlocks between concurrent submissions referencing overlapping
+/// tasks in different orders. Call before per-row reads in a transaction.
+pub async fn lock_tasks(
+    conn: &mut sqlx::PgConnection,
+    community: &CommunityId,
+    mut task_ids: Vec<Uuid>,
+) -> Result<()> {
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    sqlx::query(
+        "SELECT task_id FROM tasks WHERE community_id = $1 AND task_id = ANY($2) FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(&task_ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Count open (not completed) prerequisites of a task, same channel.
 pub async fn count_open_prerequisites(
     conn: &mut sqlx::PgConnection,
@@ -533,13 +553,21 @@ pub async fn write_task(
             .execute(&mut *conn)
             .await?;
         }
+        // Partial update: columns not asserted by the event keep their row
+        // value (COALESCE), so a bare CLI transition cannot wipe the task's
+        // graph metadata. Assignee is intentionally immutable post-create
+        // (NIP-TK: assignee changes are creator-only and transitions never
+        // reassign). Prerequisite edges below: only rebuilt when the event
+        // carries `needs` tags; otherwise preserved.
         ValidatedTransition::Update { .. } => {
             let updated = sqlx::query(
                 r#"
                 UPDATE tasks SET latest_event_id = $3, title = $4, description = $5,
-                                 status = $6, assignee = $7, parent_task_id = $8,
-                                 claimed_by = $9, lease_until = $10, evidence = $11,
-                                 result = $12, updated_at = now()
+                                 status = $6, assignee = assignee,
+                                 parent_task_id = COALESCE($8, parent_task_id),
+                                 claimed_by = $9, lease_until = $10,
+                                 evidence = COALESCE($11, evidence),
+                                 result = COALESCE($12, result), updated_at = now()
                 WHERE community_id = $1 AND task_id = $2
                 "#,
             )
@@ -549,7 +577,10 @@ pub async fn write_task(
             .bind(&req.title)
             .bind(&req.description)
             .bind(req.target_status.as_str())
-            .bind(req.assignee.as_deref())
+            // Assignee is immutable post-create: never written on update, so
+            // a non-creator transition cannot reassign the task (NIP-TK:
+            // assignee changes are creator-only).
+            .bind(None::<&[u8]>)
             .bind(req.parent_task_id)
             .bind(claimed_by.as_deref())
             .bind(lease_until)
@@ -563,15 +594,17 @@ pub async fn write_task(
         }
     }
 
-    // Replace prerequisite edges (create and any update carrying needs tags —
-    // the event is the full desired state, matching replaceable semantics).
-    sqlx::query("DELETE FROM task_prerequisites WHERE community_id = $1 AND task_id = $2")
-        .bind(community.as_uuid())
-        .bind(req.task_id)
-        .execute(&mut *conn)
-        .await?;
-    for prereq in &req.prerequisites {
-        sqlx::query(
+    // Replace prerequisite edges: on create (event is the full desired
+    // state), or on an update that explicitly carries needs tags. Updates
+    // without needs tags (CLI transitions) preserve existing edges.
+    if matches!(validated, ValidatedTransition::Create) || !req.prerequisites.is_empty() {
+        sqlx::query("DELETE FROM task_prerequisites WHERE community_id = $1 AND task_id = $2")
+            .bind(community.as_uuid())
+            .bind(req.task_id)
+            .execute(&mut *conn)
+            .await?;
+        for prereq in &req.prerequisites {
+            sqlx::query(
             "INSERT INTO task_prerequisites (community_id, task_id, prerequisite_id) VALUES ($1, $2, $3)",
         )
         .bind(community.as_uuid())
@@ -579,6 +612,7 @@ pub async fn write_task(
         .bind(prereq)
         .execute(&mut *conn)
         .await?;
+        }
     }
     Ok(())
 }

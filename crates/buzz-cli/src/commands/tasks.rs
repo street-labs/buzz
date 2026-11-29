@@ -76,6 +76,56 @@ fn parse_content(raw: &str) -> (String, String, Option<String>) {
     )
 }
 
+/// Extract the first value of a named tag from a raw event JSON.
+fn tag_value(e: &serde_json::Value, name: &str) -> Option<String> {
+    e.get("tags").and_then(|t| t.as_array()).and_then(|tags| {
+        tags.iter().find_map(|t| {
+            let arr = t.as_array()?;
+            if arr.first().and_then(|v| v.as_str()) == Some(name) {
+                arr.get(1).and_then(|v| v.as_str()).map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// All values of a named tag from a raw event JSON.
+fn tag_values(e: &serde_json::Value, name: &str) -> Vec<String> {
+    e.get("tags")
+        .and_then(|t| t.as_array())
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|t| {
+                    let arr = t.as_array()?;
+                    if arr.first().and_then(|v| v.as_str()) == Some(name) {
+                        arr.get(1).and_then(|v| v.as_str()).map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Pick the latest raw event per d tag (created_at, then event id as a
+/// deterministic tie-break).
+fn latest_raw_event<'a>(events: &'a [serde_json::Value], d: &str) -> Option<&'a serde_json::Value> {
+    events
+        .iter()
+        .filter(|e| tag_value(e, "d").as_deref() == Some(d))
+        .max_by_key(|e| {
+            (
+                e.get("created_at").and_then(|c| c.as_u64()).unwrap_or(0),
+                e.get("id")
+                    .and_then(|i| i.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        })
+}
+
 /// Reduced view of a task: latest event per d tag.
 fn reduce_latest(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut latest: std::collections::HashMap<String, &serde_json::Value> =
@@ -96,10 +146,14 @@ fn reduce_latest(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
             })
             .unwrap_or_default();
         let created = e.get("created_at").and_then(|c| c.as_u64()).unwrap_or(0);
-        let cur = latest
-            .get(&d)
-            .map(|c| c.get("created_at").and_then(|c| c.as_u64()).unwrap_or(0));
-        if cur.map(|c| created > c).unwrap_or(true) {
+        // Same-second ties resolve by event id for deterministic output.
+        let tie = e.get("id").and_then(|i| i.as_str()).unwrap_or("");
+        let newer = latest.get(&d).map(|c| {
+            let c_created = c.get("created_at").and_then(|c| c.as_u64()).unwrap_or(0);
+            let c_tie = c.get("id").and_then(|i| i.as_str()).unwrap_or("");
+            (created, tie) > (c_created, c_tie)
+        });
+        if newer.unwrap_or(true) {
             latest.insert(d, e);
         }
     }
@@ -251,9 +305,27 @@ pub async fn cmd_update(
     });
     let resp = client.query(&filter).await?;
     let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
-    let latest = reduce_latest(&events)
-        .into_iter()
-        .find(|t| t.get("task_id").and_then(|v| v.as_str()) == Some(&task_id.to_string()));
+    // The raw latest event: source for the tags this transition must carry
+    // forward (needs/assignee/parent) so the update doesn't wipe graph
+    // metadata under replaceable semantics.
+    let raw_latest = latest_raw_event(&events, &task_id.to_string());
+    // NIP-33 LWW tie-break keeps the lowest event id at equal created_at, so
+    // a transition submitted in the same second as the latest event can be
+    // silently dropped. Bump created_at past the latest event's.
+    let now_ts = chrono::Utc::now().timestamp().max(0) as u64;
+    let created_at = raw_latest
+        .and_then(|e| e.get("created_at").and_then(|c| c.as_u64()))
+        .map_or(now_ts, |t| now_ts.max(t + 1));
+    let latest = raw_latest.map(|e| {
+        let (title, description, result) =
+            parse_content(e.get("content").and_then(|c| c.as_str()).unwrap_or(""));
+        serde_json::json!({
+            "task_id": task_id.to_string(),
+            "title": title,
+            "description": description,
+            "result": result,
+        })
+    });
     match &latest {
         Some(t) => {
             content.insert(
@@ -276,22 +348,24 @@ pub async fn cmd_update(
     if let Some(r) = result {
         content.insert("result".into(), serde_json::Value::String(r.to_string()));
     }
-    // Completion requires evidence — accept --evidence or reuse prior.
+    // Completion requires evidence — accept --evidence or reuse the latest
+    // event's evidence (not any older revision's).
     if status == Status::Completed && evidence.is_none() {
-        let prior = events.iter().find_map(|e| {
-            e.get("tags").and_then(|t| t.as_array()).and_then(|tags| {
-                tags.iter().find_map(|t| {
-                    let arr = t.as_array()?;
-                    if arr.first().and_then(|v| v.as_str()) == Some("evidence") {
-                        arr.get(1).and_then(|v| v.as_str()).map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
-            })
-        });
-        if let Some(prior) = prior {
+        if let Some(prior) = raw_latest.and_then(|e| tag_value(e, "evidence")) {
             tags.push(tag("evidence", &prior)?);
+        }
+    }
+    // Carry forward graph metadata the update doesn't otherwise assert, so a
+    // transition preserves needs/assignee/parent instead of clearing them.
+    if let Some(e) = raw_latest {
+        for n in tag_values(e, "needs") {
+            tags.push(tag("needs", &n)?);
+        }
+        if let Some(a) = tag_value(e, "assignee") {
+            tags.push(tag("assignee", &a)?);
+        }
+        if let Some(p) = tag_value(e, "parent") {
+            tags.push(tag("parent", &p)?);
         }
     }
 
@@ -299,6 +373,7 @@ pub async fn cmd_update(
         Kind::Custom(KIND_TASK),
         serde_json::to_string(&content).unwrap_or_default().as_str(),
     )
+    .custom_created_at(nostr::Timestamp::from(created_at))
     .tags(tags);
     let event = client.sign_event(builder)?;
     let resp = client.submit_event(event).await?;
@@ -317,14 +392,14 @@ pub async fn cmd_list(
     if let Some(s) = status {
         Status::parse(s)?;
     }
-    let mut filter = serde_json::json!({
+    // Status filtering happens client-side below: NIP-12 tag filters only
+    // support single-character tag names, so `#status` would not filter
+    // server-side and would make --limit misleading.
+    let filter = serde_json::json!({
         "kinds": [KIND_TASK],
         "#h": [channel],
         "limit": limit.unwrap_or(200).min(500),
     });
-    if let Some(s) = status {
-        filter["#status"] = serde_json::json!([s]);
-    }
     let resp = client.query(&filter).await?;
     let events: Vec<serde_json::Value> = serde_json::from_str(&resp).unwrap_or_default();
     let reduced = reduce_latest(&events);
