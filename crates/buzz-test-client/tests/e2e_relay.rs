@@ -2234,6 +2234,7 @@ async fn test_task_claim_preserves_graph_metadata() {
     let channel = create_test_channel(&keys).await;
     let mut client = BuzzTestClient::connect(&url, &keys).await.expect("connect");
 
+    let test_seq = std::sync::atomic::AtomicU64::new(1);
     let task_event = |task_id: &uuid::Uuid,
                       status: &str,
                       needs: &[uuid::Uuid],
@@ -2263,8 +2264,15 @@ async fn test_task_claim_preserves_graph_metadata() {
                 .unwrap(),
             );
         }
+        if status == "completed" {
+            tags.push(Tag::parse(["evidence", "sha256:e2e"]).unwrap());
+        }
         let content = serde_json::json!({"title": format!("task {task_id}")}).to_string();
+        // Strictly increasing created_at: the relay's NIP-33 LWW tie-break
+        // drops same-second events with higher ids.
+        let seq = test_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64;
         EventBuilder::new(Kind::Custom(39110), &content)
+            .custom_created_at(Timestamp::now() + seq)
             .tags(tags)
             .sign_with_keys(&keys)
             .unwrap()
@@ -2272,13 +2280,36 @@ async fn test_task_claim_preserves_graph_metadata() {
 
     let task = uuid::Uuid::new_v4();
     let parent = uuid::Uuid::new_v4();
+    let prereq = uuid::Uuid::new_v4();
     let assignee = keys.public_key().to_hex();
+
+    // Prerequisite task: waiting → ready → claimed → completed, so the main
+    // task's prerequisite gate is satisfied.
+    let ok = client
+        .send_event(task_event(&prereq, "waiting", &[], None, None, false))
+        .await
+        .expect("send prereq");
+    assert!(ok.accepted, "prereq create rejected: {}", ok.message);
+    for (status, lease) in [("ready", false), ("claimed", true), ("completed", false)] {
+        let ok = client
+            .send_event(task_event(&prereq, status, &[], None, None, lease))
+            .await
+            .expect("send prereq transition");
+        assert!(ok.accepted, "prereq {status} rejected: {}", ok.message);
+    }
+
+    // Parent task must exist in the channel.
+    let ok = client
+        .send_event(task_event(&parent, "waiting", &[], None, None, false))
+        .await
+        .expect("send parent");
+    assert!(ok.accepted, "parent create rejected: {}", ok.message);
 
     let ok = client
         .send_event(task_event(
             &task,
             "waiting",
-            &[parent],
+            &[prereq],
             Some(&parent),
             Some(&assignee),
             false,
@@ -2291,7 +2322,7 @@ async fn test_task_claim_preserves_graph_metadata() {
         .send_event(task_event(
             &task,
             "ready",
-            &[parent],
+            &[prereq],
             Some(&parent),
             Some(&assignee),
             false,
@@ -2304,7 +2335,7 @@ async fn test_task_claim_preserves_graph_metadata() {
         .send_event(task_event(
             &task,
             "claimed",
-            &[parent],
+            &[prereq],
             Some(&parent),
             Some(&assignee),
             true,
