@@ -184,6 +184,9 @@ enum Cmd {
     /// Create, trigger, and manage workflows
     #[command(subcommand)]
     Workflows(WorkflowsCmd),
+    /// Create, claim, and complete tasks (durable agent work ledger)
+    #[command(subcommand)]
+    Tasks(TasksCmd),
     /// Read the activity feed
     #[command(subcommand)]
     Feed(FeedCmd),
@@ -703,6 +706,115 @@ pub enum UsersCmd {
         /// Presence status
         #[arg(long, value_enum)]
         status: PresenceStatus,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum TasksCmd {
+    /// Create a task in a channel
+    #[command(
+        after_help = "Examples:\n  buzz task create --channel <UUID> --title 'Implement lease renewal'\n  buzz task create --channel <UUID> --title 'Child step' --needs <UUID> --needs <UUID>"
+    )]
+    Create {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Task title
+        #[arg(long)]
+        title: String,
+        /// Longer description
+        #[arg(long)]
+        description: Option<String>,
+        /// Assignee pubkey (hex)
+        #[arg(long)]
+        assignee: Option<String>,
+        /// Parent task UUID (decomposition)
+        #[arg(long)]
+        parent: Option<String>,
+        /// Prerequisite task UUID (repeatable)
+        #[arg(long = "needs")]
+        needs: Vec<String>,
+        /// Create directly as ready (only valid without prerequisites)
+        #[arg(long)]
+        ready: bool,
+    },
+    /// Transition a task (status, claim, release, block, cancel, fail)
+    #[command(
+        after_help = "Examples:\n  buzz task update --channel <UUID> --task <UUID> --status ready\n  buzz task update --channel <UUID> --task <UUID> --status failed --result 'blocked by X'"
+    )]
+    Update {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Task UUID
+        #[arg(long)]
+        task: String,
+        /// New status
+        #[arg(long)]
+        status: String,
+        /// Free-text result / failure reason
+        #[arg(long)]
+        result: Option<String>,
+        /// Claim lease duration in minutes (claimed status only, max 1440)
+        #[arg(long)]
+        lease_minutes: Option<u64>,
+        /// Completion evidence (sha256 hex or URL)
+        #[arg(long)]
+        evidence: Option<String>,
+    },
+    /// Complete a task with evidence
+    #[command(
+        after_help = "Examples:\n  buzz task complete --channel <UUID> --task <UUID> --evidence 'https://github.com/block/buzz/pull/803'\n  buzz task complete --channel <UUID> --task <UUID> --evidence <sha256> --result 'done in PR #803'"
+    )]
+    Complete {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Task UUID
+        #[arg(long)]
+        task: String,
+        /// Completion evidence (sha256 hex or URL)
+        #[arg(long)]
+        evidence: String,
+        /// Free-text completion summary
+        #[arg(long)]
+        result: Option<String>,
+    },
+    /// Atomically claim a task (exclusive lease; losers get a conflict)
+    #[command(
+        after_help = "Examples:\n  buzz task claim --channel <UUID> --task <UUID>\n  buzz task claim --channel <UUID> --task <UUID> --lease-minutes 60"
+    )]
+    Claim {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Task UUID
+        #[arg(long)]
+        task: String,
+        /// Lease duration in minutes (default 30, max 1440)
+        #[arg(long)]
+        lease_minutes: Option<u64>,
+    },
+    /// List tasks in a channel
+    List {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Filter by status
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum number of events to fetch
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Get one task's current state
+    Get {
+        /// Channel UUID
+        #[arg(long)]
+        channel: String,
+        /// Task UUID
+        #[arg(long)]
+        task: String,
     },
 }
 
@@ -1572,6 +1684,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Dms(sub) => commands::dms::dispatch(sub, &client).await,
         Cmd::Users(sub) => commands::users::dispatch(sub, &client, &cli.format).await,
         Cmd::Workflows(sub) => commands::workflows::dispatch(sub, &client).await,
+        Cmd::Tasks(sub) => commands::tasks::dispatch(sub, &client).await,
         Cmd::Feed(sub) => commands::feed::dispatch(sub, &client, &cli.format).await,
         Cmd::Social(sub) => commands::social::dispatch(sub, &client).await,
         Cmd::Notes(sub) => commands::notes::dispatch(sub, &client).await,
@@ -1616,6 +1729,7 @@ mod tests {
             "reactions",
             "repos",
             "social",
+            "tasks",
             "upload",
             "users",
             "workflows",

@@ -57,6 +57,7 @@ pub async fn handle_command(
         KIND_DM_HIDE => handle_dm_hide(tenant, state, &event, &auth).await,
         KIND_WORKFLOW_DEF => handle_workflow_def(tenant, state, &event, &auth).await,
         KIND_WORKFLOW_TRIGGER => handle_workflow_trigger(tenant, state, &event, &auth).await,
+        KIND_TASK => handle_task(tenant, state, &event, &auth).await,
         KIND_APPROVAL_GRANT => handle_approval_grant(tenant, state, &event, &auth).await,
         KIND_APPROVAL_DENY => handle_approval_deny(tenant, state, &event, &auth).await,
         _ => Err(IngestError::Rejected(format!(
@@ -779,6 +780,204 @@ async fn handle_workflow_def(
         event_id: event.id.to_hex(),
         accepted: true,
         message: format!("response:{}", resp),
+    })
+}
+
+async fn handle_task(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    auth: &IngestAuth,
+) -> Result<IngestResult, IngestError> {
+    use std::str::FromStr;
+
+    use buzz_db::task::{self, TaskStatus, TransitionError, TransitionRequest};
+
+    let actor = auth.pubkey().to_bytes().to_vec();
+    let community = tenant.community();
+
+    // 1. Tags: channel, task uuid, status, optional fields.
+    let channel_id_str = extract_h_tag(event)
+        .ok_or_else(|| IngestError::Rejected("invalid: missing h tag (channel_id)".into()))?;
+    let channel_id = Uuid::parse_str(&channel_id_str)
+        .map_err(|_| IngestError::Rejected("invalid: bad channel_id format".into()))?;
+    let task_id_str = extract_d_tag(event)
+        .ok_or_else(|| IngestError::Rejected("invalid: missing d tag (task_id)".into()))?;
+    let task_id = Uuid::parse_str(&task_id_str)
+        .map_err(|_| IngestError::Rejected("invalid: d tag must be a task UUID".into()))?;
+    let status_str = extract_tag(event, "status")
+        .ok_or_else(|| IngestError::Rejected("invalid: missing status tag".into()))?;
+    let target_status = TaskStatus::from_str(&status_str).map_err(|_| {
+        IngestError::Rejected(format!("invalid: unknown task status: {status_str}"))
+    })?;
+
+    let assignee = match extract_tag(event, "assignee") {
+        Some(hex_str) => Some(decode_pubkey(&hex_str)?),
+        None => None,
+    };
+    let parent_task_id = match extract_tag(event, "parent") {
+        Some(s) => Some(Uuid::parse_str(&s).map_err(|_| {
+            IngestError::Rejected("invalid: parent tag must be a task UUID".into())
+        })?),
+        None => None,
+    };
+    let evidence = extract_tag(event, "evidence");
+    let lease_until = match extract_tag(event, "lease") {
+        Some(s) => Some(
+            s.parse::<i64>()
+                .ok()
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .ok_or_else(|| {
+                    IngestError::Rejected("invalid: lease tag must be a unix timestamp".into())
+                })?,
+        ),
+        None => None,
+    };
+    let needs: Vec<Uuid> = event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == "needs")
+        .filter_map(|t| t.content().map(|s| s.to_string()))
+        .map(|s| {
+            Uuid::parse_str(&s)
+                .map_err(|_| IngestError::Rejected("invalid: needs tag must be a task UUID".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if needs.contains(&task_id) {
+        return Err(IngestError::Rejected(
+            "invalid: a task cannot depend on itself".into(),
+        ));
+    }
+
+    // 2. Content: {title, description, result}.
+    #[derive(serde::Deserialize)]
+    struct TaskContent {
+        title: String,
+        #[serde(default)]
+        description: String,
+        #[serde(default)]
+        result: Option<String>,
+    }
+    let content: TaskContent = serde_json::from_str(&event.content).map_err(|_| {
+        IngestError::Rejected("invalid: content must be a JSON object with a title".into())
+    })?;
+
+    let req = TransitionRequest {
+        task_id,
+        channel_id,
+        actor: actor.clone(),
+        title: content.title,
+        description: content.description,
+        target_status,
+        assignee,
+        parent_task_id,
+        lease_until,
+        evidence,
+        result: content.result,
+        prerequisites: needs,
+    };
+
+    // 3. Membership: only channel members may create or transition tasks.
+    let is_member = state
+        .is_member_cached(tenant.community(), channel_id, &actor)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: membership check: {e}")))?;
+    if !is_member {
+        return Err(IngestError::Rejected(
+            "forbidden: not a member of this channel".into(),
+        ));
+    }
+
+    // 4. Persist the event transactionally, then mutate the task row on the
+    // same connection: claim exclusivity (row lock) is atomic with event
+    // persistence — the core guarantee NIP-TK exists to provide.
+    let tx = match persist_command_event(state, tenant, event, Some(channel_id)).await? {
+        PersistResult::Duplicate => {
+            return Ok(IngestResult {
+                event_id: event.id.to_hex(),
+                accepted: true,
+                message: "duplicate".into(),
+            });
+        }
+        PersistResult::Inserted(tx) => tx,
+    };
+
+    let mut tx = tx;
+    let conn = tx.as_mut();
+
+    let current = task::get_task_for_update(conn, &community, task_id)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: task lookup: {e}")))?;
+
+    // Link invariants: parent and prerequisites must exist in the same
+    // channel. Parent is advisory; prereqs gate readiness/completion.
+    if let Some(parent) = req.parent_task_id {
+        if parent != task_id {
+            match task::get_task_for_update(conn, &community, parent).await {
+                Ok(Some(p)) if p.channel_id == channel_id => {}
+                _ => {
+                    return Err(IngestError::Rejected(
+                        "invalid: parent task must exist in the same channel".into(),
+                    ));
+                }
+            }
+        }
+    }
+    for prereq in &req.prerequisites {
+        match task::get_task_for_update(conn, &community, *prereq).await {
+            Ok(Some(p)) if p.channel_id == channel_id => {}
+            _ => {
+                return Err(IngestError::Rejected(
+                    "invalid: prerequisite must exist in the same channel".into(),
+                ));
+            }
+        }
+    }
+
+    let prereqs_complete = task::all_completed(conn, &community, &req.prerequisites)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: prereq check: {e}")))?;
+
+    // Cycle rejection on edges that would close a loop.
+    for prereq in &req.prerequisites {
+        if task::prerequisite_cycle_exists(conn, &community, task_id, *prereq)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: cycle check: {e}")))?
+        {
+            return Err(IngestError::Rejected(
+                "invalid: prerequisite graph would contain a cycle".into(),
+            ));
+        }
+    }
+
+    let now = Utc::now();
+    let validated = task::validate_transition(&req, current.as_ref(), prereqs_complete, now)
+        .map_err(|e| match e {
+            TransitionError::AlreadyClaimed => {
+                IngestError::Rejected("invalid: task already claimed".into())
+            }
+            TransitionError::PrerequisitesIncomplete => {
+                IngestError::Rejected("invalid: prerequisites incomplete".into())
+            }
+            TransitionError::InvalidLease(m) => {
+                IngestError::Rejected(format!("invalid: lease: {m}"))
+            }
+            TransitionError::InvalidTransition(m) => IngestError::Rejected(format!("invalid: {m}")),
+        })?;
+
+    let event_id_bytes = event.id.as_bytes().to_vec();
+    task::write_task(conn, &community, &req, &validated, &event_id_bytes)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: task write: {e}")))?;
+
+    tx.commit()
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: commit transaction: {e}")))?;
+
+    Ok(IngestResult {
+        event_id: event.id.to_hex(),
+        accepted: true,
+        message: format!("task:{task_id} status:{}", target_status.as_str()),
     })
 }
 

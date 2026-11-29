@@ -842,6 +842,7 @@ dependencies = [
  "buzz-persona",
  "buzz-sdk",
  "buzz-ws-client",
+ "chrono",
  "clap",
  "diffy",
  "hex",

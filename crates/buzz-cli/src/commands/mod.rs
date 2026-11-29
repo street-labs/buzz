@@ -13,6 +13,8 @@ pub mod pr;
 pub mod reactions;
 pub mod repos;
 pub mod social;
+/// Buzz task graph (NIP-TK).
+pub mod tasks;
 pub mod upload;
 pub mod users;
 pub mod workflows;

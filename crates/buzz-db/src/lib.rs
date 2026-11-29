@@ -35,6 +35,8 @@ pub mod partition;
 pub mod reaction;
 /// Relay-level membership persistence (NIP-43).
 pub mod relay_members;
+/// Buzz task graph (NIP-TK): durable task state and transactional transitions.
+pub mod task;
 /// Thread metadata persistence.
 pub mod thread;
 /// User profile persistence.
