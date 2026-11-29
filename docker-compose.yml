@@ -101,9 +101,10 @@ services:
     restart: unless-stopped
 
   minio:
-    image: minio/minio:latest
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5 # pinned: official MinIO images were removed from Docker Hub/Quay when minio/minio was archived
     container_name: buzz-minio
-    command: server /data --console-address ":9001"
+    # bitnami image defaults: server on /bitnami/minio/data, console on :9001
+    command: server /bitnami/minio/data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: buzz_dev
       MINIO_ROOT_PASSWORD: buzz_dev_secret
@@ -111,7 +112,7 @@ services:
       - "9000:9000"
       - "9001:9001"
     volumes:
-      - minio-data:/data
+      - minio-data:/bitnami/minio/data
     networks:
       - buzz-net
     healthcheck:
@@ -130,7 +131,7 @@ services:
     restart: unless-stopped
 
   minio-init:
-    image: minio/mc:latest
+    image: bitnamilegacy/minio-client:2025.7.21-debian-12-r3 # pinned: official mc images removed when minio/minio was archived
     container_name: buzz-minio-init
     depends_on:
       minio:

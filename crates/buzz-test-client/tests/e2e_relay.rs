@@ -2270,7 +2270,7 @@ async fn test_task_claim_preserves_graph_metadata() {
         let content = serde_json::json!({"title": format!("task {task_id}")}).to_string();
         // Strictly increasing created_at: the relay's NIP-33 LWW tie-break
         // drops same-second events with higher ids.
-        let seq = test_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64;
+        let seq = test_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         EventBuilder::new(Kind::Custom(39110), &content)
             .custom_created_at(Timestamp::now() + seq)
             .tags(tags)
